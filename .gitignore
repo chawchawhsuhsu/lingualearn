@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+*.pt
+.env
+.streamlit/secrets.toml
+*.db
