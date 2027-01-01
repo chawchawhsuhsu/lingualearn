@@ -211,12 +211,12 @@ def practice(user):
 def object_practice(user):
     uid = user["id"]
     st.title("Object vocabulary practice 📷")
-    st.caption("Show an everyday object and learn its English word. Supported objects: "
-               + ", ".join(vision.SUPPORTED_CLASSES) + ".")
+    st.caption("Show any everyday object to identify it and practise English vocabulary "
+               "(open-vocabulary fallback enabled alongside local detection).")
     prof = db.fetch_one("SELECT camera_consent FROM student_profiles WHERE user_id=?", (uid,)) or {}
     if not prof.get("camera_consent"):
         st.info("**Before using the camera or uploads** - what happens to your image:\n\n"
-                "- It is analysed in memory by an object-detection model.\n"
+                "- It is analysed in memory (resized before any check).\n"
                 "- **The image is not saved.** Only the detected word, confidence and time are logged.\n"
                 "- Results can be wrong; you can always pick a word manually.")
         if st.button("I understand and consent", type="primary"):
@@ -228,14 +228,7 @@ def object_practice(user):
 
     model, msg = vision.load_detector()
     if model is None:
-        st.warning(f"Object detection is unavailable ({msg}). You can still practise by choosing a word manually below.")
-        if st.button("Retry loading the detector"):
-            vision.load_detector.cache_clear()
-            st.rerun()
-    else:
-        cov = vision.class_coverage(model)
-        if cov["missing"]:
-            st.caption(f"Note: this model does not cover: {', '.join(cov['missing'])}.")
+        st.caption(f"Local YOLO not active ({msg}) — using open-vocabulary / manual fallback.")
 
     src = st.radio("Image source", ["Upload a photo", "Use camera"], horizontal=True)
     data = None
@@ -254,14 +247,22 @@ def object_practice(user):
                 st.error(err)
                 st.session_state.pop("cv_digest", None)
             else:
-                with st.spinner("Looking for objects..."):
-                    result = vision.detect(img)
+                with st.spinner("Identifying object..."):
+                    result = vision.detect(img, open_vocab=True)
                 logs = {}
-                for d in result["detections"]:
-                    logs[d["class_label"]] = logs.get(d["class_label"]) or vision.log_recognition(
-                        uid, d["class_label"], d["confidence"], result["model_version"])
-                st.session_state.update({"cv_digest": digest, "cv_result": result, "cv_logs": logs,
-                                         "cv_image": vision.annotate(img, result["detections"])})
+                for d in result.get("detections", []):
+                    lbl = d["class_label"]
+                    logs[lbl] = logs.get(lbl) or vision.log_recognition(
+                        uid, lbl, d["confidence"], result["model_version"]
+                    )
+                has_boxes = any("box" in d and len(d["box"]) == 4 for d in result.get("detections", []))
+                preview = vision.annotate(img, result["detections"]) if has_boxes else img
+                st.session_state.update({
+                    "cv_digest": digest,
+                    "cv_result": result,
+                    "cv_logs": logs,
+                    "cv_image": preview,
+                })
         result = st.session_state.get("cv_result")
         if result and st.session_state.get("cv_digest") == digest:
             _show_detection(uid, result)
@@ -272,15 +273,15 @@ def object_practice(user):
 
 def _show_detection(uid, result):
     st.image(st.session_state["cv_image"], caption="Analysed in memory - this image is not stored.")
-    if result["status"] in ("model_unavailable", "error"):
+    if result["status"] in ("model_unavailable", "error") and not result.get("detections"):
         st.warning(result["message"] or "Detection is unavailable. Please choose a word manually below.")
         return
-    dets = result["detections"]
+    dets = result.get("detections", [])
     if not dets:
-        st.info("No supported object was found. Try a clearer, well-lit photo with the object in the centre - "
+        st.info("No object could be identified. Try a clearer, well-lit photo with the object in the centre - "
                 "or choose a word manually below.")
         return
-    st.caption(f"Model: {result['model_version']} · {result['inference_ms']} ms")
+    st.caption(f"Source: {result['model_version']} · {result['inference_ms']} ms")
     best_per_class = {}
     for d in dets:
         best_per_class.setdefault(d["class_label"], d)
@@ -289,7 +290,9 @@ def _show_detection(uid, result):
     def label(c):
         d = best_per_class[c]
         v = vision.vocab_for_class(c)
-        return f"{v['word'] if v else c} ({d['confidence']:.0%}" + ("" if vision.is_confident(d) else ", uncertain") + ")"
+        tag = "" if vision.is_confident(d) else ", uncertain"
+        vocab_tag = "" if (v or d.get("in_vocab")) else ", new word"
+        return f"{v['word'] if v else c} ({d['confidence']:.0%}{tag}{vocab_tag})"
 
     if len(options) > 1:
         st.write("Several objects were found. Pick one to practise:")
@@ -298,11 +301,22 @@ def _show_detection(uid, result):
     if not vision.is_confident(d):
         st.warning(f"I'm not sure about this one (below {CV_CONF_THRESHOLD:.0%} confidence). "
                    "Check the word card - if it looks wrong, try another photo or pick manually.")
+
     v = vision.vocab_for_class(choice)
-    if not v:
-        st.info("This object has no vocabulary entry yet.")
+    if v:
+        _word_card_and_quiz(uid, v, st.session_state["cv_logs"].get(choice), key=f"cv_{choice}")
         return
-    _word_card_and_quiz(uid, v, st.session_state["cv_logs"].get(choice), key=f"cv_{choice}")
+
+    fallback_vocab = {
+        "id": None,
+        "word": choice,
+        "level": "Open-vocab",
+        "object_class": choice,
+        "definition": d.get("definition") or f"An everyday object identified as '{choice}'.",
+        "example_sentence": d.get("example_sentence") or f"I can see a {choice} in this picture.",
+    }
+    st.info("Not in the pre-loaded vocabulary library yet — practising with an on-the-fly card.")
+    _word_card_and_quiz(uid, fallback_vocab, st.session_state["cv_logs"].get(choice), key=f"cv_open_{choice}")
 
 
 def _manual_picker(uid):
@@ -315,13 +329,17 @@ def _manual_picker(uid):
 
 
 def _word_card_and_quiz(uid, v, log_id, key, manual=False):
-    saved = v["id"] in learning.saved_ids(uid)
+    vocab_id = v.get("id")
+    if vocab_id is not None:
+        saved = vocab_id in learning.saved_ids(uid)
+        if st.button("★ Saved" if saved else "☆ Save word", key=f"{key}_save"):
+            learning.toggle_saved(uid, vocab_id)
+            st.rerun()
+    else:
+        st.caption("Save-to-library is only available for published vocabulary entries.")
     st.markdown(f"### {v['word']}  ·  {v['level']}")
     st.write(v["definition"])
     st.write(f"*Example:* {v['example_sentence']}")
-    if st.button("★ Saved" if saved else "☆ Save word", key=f"{key}_save"):
-        learning.toggle_saved(uid, v["id"])
-        st.rerun()
     qkey, rkey = f"{key}_q", f"{key}_res"
     if qkey not in st.session_state:
         st.session_state[qkey] = vision.build_word_question(v, random.Random())
